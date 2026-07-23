@@ -2,7 +2,7 @@
 
 Codex Quota 是一个原生 macOS 菜单栏应用 + 桌面小组件，用来在桌面上查看 Codex 的本地额度消耗情况。
 
-它会读取本机 `~/.codex` 目录下的 Codex rollout 日志，解析 token 统计事件，然后把脱敏后的额度快照写入本地缓存。桌面小组件只读取这个缓存并展示数据，不直接扫描日志。
+它通过 ChatGPT 内置 Codex app-server 读取 Codex 总额度，并通过 ChatGPT 官方账户接口读取与 Codex 总览页一致的每日 Token 数据，然后把脱敏后的快照写入本地缓存。桌面小组件只读取这个缓存并展示数据，不直接请求网络、调用 app-server 或扫描日志。
 
 ## 项目简介和桌面小组件效果说明
 
@@ -128,33 +128,47 @@ https://github.com/Zaki362/codex-widget
 
 ## Codex 额度数据怎么读取、怎么计算
 
-Codex Quota 只扫描以下本地文件：
+Codex Quota 会扫描以下本地日志，用于判断 Codex 是否活跃以及记录最近事件时间：
 
 ```text
 ~/.codex/sessions/**/rollout-*.jsonl
 ~/.codex/archived_sessions/*.jsonl
 ```
 
-它不会读取：
+主应用还会临时读取：
 
 ```text
 ~/.codex/auth.json
 ```
 
-解析逻辑只关注 rollout 日志里的 token 统计事件：
+rollout 解析只关注 token 统计事件；这些本地事件不再作为小组件 Token 数字的来源：
 
 ```text
 event_msg.payload.type == "token_count"
 ```
 
-字段映射：
+额度口径：
 
 ```text
-rate_limits.primary.used_percent       -> 5小时额度已用百分比
-rate_limits.secondary.used_percent     -> 周限额已用百分比
-rate_limits.*.resets_at                -> 额度重置时间
-last_token_usage.total_tokens          -> 按本地日期聚合 token 消耗
+account/rateLimits/read.result.rateLimits
+limitId == "codex"
+primary   -> 5 小时总额度窗口
+secondary -> 周总额度窗口
+remaining = 100 - usedPercent
 ```
+
+上游新版可能只返回一个 `10080` 分钟的周窗口，并将其放在 `primary`。应用现在按 `windowDurationMins` 而不是字段位置识别窗口：`300` 分钟映射为 5 小时，`10080` 分钟映射为周限额；存在周窗口但没有 300 分钟窗口时，将 5 小时标记为不限额。不限额状态显示满进度条和闪电图标，不显示百分比或重置时间。
+
+`rateLimitsByLimitId.codex_bengalfox` 是 GPT-5.3-Codex-Spark 的独立模型额度，不参与桌面小组件的总额度展示。实时额度暂时不可用时，保留上一次成功的 `codex` 总额度并标记为较旧，不切换到日志或模型额度。
+
+Token 口径：
+
+```text
+GET /backend-api/wham/profiles/me
+stats.daily_usage_buckets[].tokens     -> 按官方日期聚合的每日 Token
+```
+
+主应用只从本机 `~/.codex/auth.json` 临时读取当前账户的访问凭证用于上述请求；凭证不会写入快照或日志。官方 Token 请求失败时保留上一次成功结果，不回退到 rollout 日志口径。
 
 小组件展示的是剩余额度：
 
@@ -162,7 +176,7 @@ last_token_usage.total_tokens          -> 按本地日期聚合 token 消耗
 remaining = 100 - used_percent
 ```
 
-近 5 天趋势图使用 `last_token_usage.total_tokens` 按本地自然日聚合。日均 token 消耗则基于这 5 天的数据计算。
+近 5 天趋势图直接使用官方返回的最近 5 个 `daily_usage_buckets`，日均 Token 基于这 5 个官方日桶计算，右上角显示最新官方日桶。不会按本地时区提前创建一个官方尚未返回的零值日期。
 
 解析后的展示快照会写入本地缓存：
 
@@ -177,10 +191,10 @@ remaining = 100 - used_percent
 菜单栏应用运行时会负责刷新数据：
 
 - 启动后自动刷新一次
-- 最近 5 分钟有 Codex token 事件时，每 60 秒做一次保底刷新
-- Codex 空闲时降频为每 15 分钟做一次保底检查，避免长时间耗电
-- 递归监听 Codex session 目录变化，发现深层 rollout 日志更新后自动刷新
-- 每分钟做一次轻量日志修改时间探测；如果发现 rollout 文件在上次快照后更新，会立即刷新
+- 检测到 Codex 日志变化后，等待 15 秒合并连续写入；自动完整刷新最短间隔为 5 分钟
+- 每 5 分钟做一次轻量日志修改时间探测，弥补文件监听可能遗漏的变化
+- Codex 空闲时降频为每 30 分钟做一次保底刷新，避免长时间耗电
+- 递归监听 Codex session 目录变化，发现深层 rollout 日志更新后按上述节流规则刷新
 - 只扫描近 5 天趋势相关日志，以及最近 24 小时仍在写入的长会话日志；文件未变化时复用解析缓存
 - 写入新快照后调用 `WidgetCenter.reloadAllTimelines()` 请求小组件更新
 
@@ -194,9 +208,12 @@ remaining = 100 - used_percent
 
 ### v1.0.17
 
+- 将右上角 Token、近 5 天趋势和日均 Token 对齐到 Codex 总览页的官方账户口径
+- 修复本地日期早于官方日桶切换时，右上角 Token 被提前显示为 `0` 的问题
+- 官方 Token 暂时不可用时保留上一次官方结果，不回退到本地 rollout 日志口径
 - 修复长时间未使用后重新打开 Codex 时，小组件可能因深层 rollout 日志文件变化未被监听而延迟刷新的问题
 - 扩展文件监听范围：递归监听 `~/.codex/sessions/**` 下的会话目录
-- 增加每分钟轻量日志修改时间探测；即使文件监听漏掉深层变化，也会在发现 rollout 文件更新后刷新快照
+- 增加每 5 分钟轻量日志修改时间探测；即使文件监听漏掉深层变化，也会在发现 rollout 文件更新后刷新快照
 
 ### v1.0.16
 

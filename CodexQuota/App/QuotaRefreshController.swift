@@ -11,15 +11,21 @@ final class QuotaRefreshController: ObservableObject {
     @Published var launchAtLoginEnabled: Bool
 
     private let folderAccess = FolderAccessManager()
-    private let collector = CodexQuotaCollector(eventCache: RolloutParsedEventCache())
+    private let collector = CodexQuotaCollector(
+        eventCache: RolloutParsedEventCache(),
+        liveLimitProvider: CodexAppServerQuotaProvider(),
+        tokenUsageProvider: CodexProfileTokenProvider()
+    )
     private let activityScanner = RolloutLogScanner()
     private let store = QuotaSnapshotStore.defaultStore()
     private let logger = Logger(subsystem: "com.guohuaz.CodexQuota", category: "Refresh")
     private let widgetKind = "CodexQuotaWidget"
-    private let activeRefreshInterval: TimeInterval = 60
-    private let idleRefreshInterval: TimeInterval = 15 * 60
+    private let refreshCheckInterval: TimeInterval = 5 * 60
+    private let activeRefreshInterval: TimeInterval = 5 * 60
+    private let idleRefreshInterval: TimeInterval = 30 * 60
     private let activeEventWindow: TimeInterval = 5 * 60
-    private let watcherDebounceSeconds: Duration = .seconds(5)
+    private let refreshFeedbackDuration: TimeInterval = 4
+    private let watcherDebounceSeconds: Duration = .seconds(15)
     private var timer: Timer?
     private var watchers: [FolderWatcher] = []
     private var pendingRefreshTask: Task<Void, Never>?
@@ -39,7 +45,7 @@ final class QuotaRefreshController: ObservableObject {
                 await self?.refresh()
             }
         }
-        timer = Timer.scheduledTimer(withTimeInterval: activeRefreshInterval, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: refreshCheckInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 await self?.refreshIfNeeded()
             }
@@ -56,10 +62,19 @@ final class QuotaRefreshController: ObservableObject {
         await refresh()
     }
 
-    func refresh() async {
-        guard !isRefreshing else { return }
+    func refresh(showWidgetFeedback: Bool = false) async {
+        guard !isRefreshing else {
+            if showWidgetFeedback {
+                publishRefreshFeedback(.init(state: .refreshing))
+            }
+            return
+        }
         isRefreshing = true
         defer { isRefreshing = false }
+
+        if showWidgetFeedback {
+            publishRefreshFeedback(.init(state: .refreshing))
+        }
 
         let url = codexFolderURL
         let accessGranted = folderAccess.startAccessing(url)
@@ -73,7 +88,13 @@ final class QuotaRefreshController: ObservableObject {
         let collected = await Task.detached(priority: .utility) {
             collector.collect(from: url)
         }.value
-        let stableSnapshot = collected.preservingStableValues(from: snapshot)
+        var stableSnapshot = collected.preservingStableValues(from: snapshot)
+        if showWidgetFeedback {
+            stableSnapshot.refreshFeedback = RefreshFeedback(
+                state: .succeeded,
+                expiresAt: Date().addingTimeInterval(refreshFeedbackDuration)
+            )
+        }
         logger.info("Collected snapshot status=\(collected.status.rawValue, privacy: .public) stableStatus=\(stableSnapshot.status.rawValue, privacy: .public) files=\(collected.source.scannedFileCount) events=\(collected.source.parsedEventCount)")
 
         do {
@@ -87,7 +108,28 @@ final class QuotaRefreshController: ObservableObject {
             } else {
                 snapshot = .error("无法写入共享快照：\(error.localizedDescription)", rootPath: url.path)
             }
+            if showWidgetFeedback {
+                snapshot.refreshFeedback = RefreshFeedback(
+                    state: .failed,
+                    expiresAt: Date().addingTimeInterval(refreshFeedbackDuration)
+                )
+                try? store.save(snapshot)
+                reloadWidgetTimelines()
+            }
             logger.error("Failed to save snapshot: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func publishRefreshFeedback(_ feedback: RefreshFeedback) {
+        var feedbackSnapshot = snapshot.markingStaleIfNeeded()
+        feedbackSnapshot.refreshFeedback = feedback
+
+        do {
+            try store.save(feedbackSnapshot)
+            snapshot = feedbackSnapshot
+            reloadWidgetTimelines()
+        } catch {
+            logger.error("Failed to publish refresh feedback: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -104,6 +146,11 @@ final class QuotaRefreshController: ObservableObject {
             break
         }
 
+        let snapshotAge = now.timeIntervalSince(snapshot.updatedAt)
+        guard snapshotAge >= activeRefreshInterval else {
+            return false
+        }
+
         if let latestEventAt = snapshot.source.latestEventAt,
            now.timeIntervalSince(latestEventAt) <= activeEventWindow {
             return true
@@ -113,7 +160,7 @@ final class QuotaRefreshController: ObservableObject {
             return true
         }
 
-        return now.timeIntervalSince(snapshot.updatedAt) >= idleRefreshInterval
+        return snapshotAge >= idleRefreshInterval
     }
 
     private func hasRolloutLogChanges(since date: Date, now: Date) -> Bool {
@@ -214,8 +261,18 @@ final class QuotaRefreshController: ObservableObject {
         pendingRefreshTask = Task { [weak self] in
             try? await Task.sleep(for: debounce)
             guard !Task.isCancelled else { return }
-            self?.rebuildWatchers()
-            await self?.refresh()
+            guard let self else { return }
+
+            if snapshot.status == .ready || snapshot.status == .stale {
+                let remainingInterval = activeRefreshInterval - Date().timeIntervalSince(snapshot.updatedAt)
+                if remainingInterval > 0 {
+                    try? await Task.sleep(for: .seconds(remainingInterval))
+                    guard !Task.isCancelled else { return }
+                }
+            }
+
+            rebuildWatchers()
+            await refreshIfNeeded()
         }
     }
 }

@@ -51,6 +51,25 @@ public enum TrendCalendar {
         }
         return "\(absolute)"
     }
+
+    public static func todayTokenLabel(
+        from points: [DailyTokenUsage],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        compactTokenLabel(todayTokens(from: points, now: now, calendar: calendar))
+    }
+
+    public static func todayTokens(
+        from points: [DailyTokenUsage],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Int {
+        let todayKey = dayKey(for: now, calendar: calendar)
+        return points.first { $0.dayKey == todayKey }?.tokens
+            ?? points.last?.tokens
+            ?? 0
+    }
 }
 
 public enum CodexDateParser {

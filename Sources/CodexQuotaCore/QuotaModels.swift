@@ -5,7 +5,15 @@ public enum QuotaConstants {
     public static let widgetBundleIdentifier = "com.guohuaz.CodexQuota.Widget"
     public static let supportDirectoryName = "CodexQuota"
     public static let snapshotFileName = "quota-snapshot.json"
-    public static let staleAfterSeconds: TimeInterval = 5 * 60
+    public static let staleAfterSeconds: TimeInterval = 45 * 60
+    public static let manualRefreshURLScheme = "codexquota"
+    public static let manualRefreshURLHost = "refresh"
+    public static let manualRefreshURL = URL(string: "\(manualRefreshURLScheme)://\(manualRefreshURLHost)")!
+
+    public static func isManualRefreshURL(_ url: URL) -> Bool {
+        url.scheme?.caseInsensitiveCompare(manualRefreshURLScheme) == .orderedSame
+            && url.host?.caseInsensitiveCompare(manualRefreshURLHost) == .orderedSame
+    }
 }
 
 public enum SnapshotStatus: String, Codable, Equatable, Sendable {
@@ -13,6 +21,22 @@ public enum SnapshotStatus: String, Codable, Equatable, Sendable {
     case empty
     case stale
     case error
+}
+
+public enum RefreshFeedbackState: String, Codable, Equatable, Sendable {
+    case refreshing
+    case succeeded
+    case failed
+}
+
+public struct RefreshFeedback: Codable, Equatable, Sendable {
+    public var state: RefreshFeedbackState
+    public var expiresAt: Date?
+
+    public init(state: RefreshFeedbackState, expiresAt: Date? = nil) {
+        self.state = state
+        self.expiresAt = expiresAt
+    }
 }
 
 public struct QuotaSnapshot: Codable, Equatable, Sendable {
@@ -24,6 +48,7 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
     public var dailyAverageTokens: Int
     public var source: SnapshotSource
     public var message: String?
+    public var refreshFeedback: RefreshFeedback?
 
     public init(
         version: Int = 1,
@@ -33,7 +58,8 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
         trend: [DailyTokenUsage],
         dailyAverageTokens: Int,
         source: SnapshotSource,
-        message: String? = nil
+        message: String? = nil,
+        refreshFeedback: RefreshFeedback? = nil
     ) {
         self.version = version
         self.updatedAt = updatedAt
@@ -43,6 +69,7 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
         self.dailyAverageTokens = dailyAverageTokens
         self.source = source
         self.message = message
+        self.refreshFeedback = refreshFeedback
     }
 
     public func markingStaleIfNeeded(now: Date = Date()) -> QuotaSnapshot {
@@ -52,8 +79,22 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
 
         var copy = self
         copy.status = .stale
-        copy.message = "数据已超过 5 分钟未刷新"
+        copy.message = "数据已超过 45 分钟未刷新"
         return copy
+    }
+
+    public func clearingExpiredRefreshFeedback(now: Date = Date()) -> QuotaSnapshot {
+        guard let expiresAt = refreshFeedback?.expiresAt, expiresAt <= now else {
+            return self
+        }
+
+        var copy = self
+        copy.refreshFeedback = nil
+        return copy
+    }
+
+    public func activeRefreshFeedback(now: Date = Date()) -> RefreshFeedback? {
+        clearingExpiredRefreshFeedback(now: now).refreshFeedback
     }
 
     public func preservingStableValues(from previous: QuotaSnapshot, now: Date = Date()) -> QuotaSnapshot {
@@ -69,15 +110,33 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
             return self
         }
 
-        if !hasDisplayableLimitData && previous.hasDisplayableLimitData {
-            return previous.markingStaleIfNeeded(now: now)
+        var stabilized = self
+
+        if source.tokenUsageOrigin == nil,
+           previous.source.tokenUsageOrigin == .codexProfile,
+           previous.hasDisplayableTokenData {
+            stabilized.status = .stale
+            stabilized.trend = previous.trend
+            stabilized.dailyAverageTokens = previous.dailyAverageTokens
+            stabilized.source.tokenUsageOrigin = previous.source.tokenUsageOrigin
+            stabilized.message = "官方 Token 暂不可用，保留上次成功结果"
         }
 
-        if hasSuspiciousFullQuotaReset(comparedTo: previous) {
-            return previous.markingStaleIfNeeded(now: now)
+        if !stabilized.hasDisplayableLimitData && previous.hasDisplayableLimitData {
+            return stabilized.preservingLimits(
+                from: previous,
+                message: "实时额度暂不可用，保留上次成功结果"
+            )
         }
 
-        return self
+        if stabilized.hasSuspiciousFullQuotaReset(comparedTo: previous) {
+            return stabilized.preservingLimits(
+                from: previous,
+                message: "额度数据异常，保留上次成功结果"
+            )
+        }
+
+        return stabilized
     }
 
     public var hasDisplayableQuotaData: Bool {
@@ -85,7 +144,11 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
     }
 
     public var hasDisplayableLimitData: Bool {
-        limits.contains { $0.remainingPercent != nil }
+        limits.contains { $0.remainingPercent != nil || $0.isUnlimited == true }
+    }
+
+    public var hasDisplayableTokenData: Bool {
+        trend.contains { $0.tokens > 0 }
     }
 
     public static func placeholder(now: Date = Date()) -> QuotaSnapshot {
@@ -131,6 +194,14 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
 
         return false
     }
+
+    private func preservingLimits(from previous: QuotaSnapshot, message: String) -> QuotaSnapshot {
+        var copy = self
+        copy.status = .stale
+        copy.limits = previous.limits
+        copy.message = message
+        return copy
+    }
 }
 
 public struct QuotaLimit: Codable, Equatable, Sendable, Identifiable {
@@ -140,13 +211,15 @@ public struct QuotaLimit: Codable, Equatable, Sendable, Identifiable {
     public var remainingPercent: Double?
     public var resetsAt: Date?
     public var windowMinutes: Int?
+    public var isUnlimited: Bool?
 
     public init(
         id: String,
         label: String,
         usedPercent: Double?,
         resetsAt: Date?,
-        windowMinutes: Int?
+        windowMinutes: Int?,
+        isUnlimited: Bool? = nil
     ) {
         self.id = id
         self.label = label
@@ -154,6 +227,7 @@ public struct QuotaLimit: Codable, Equatable, Sendable, Identifiable {
         self.remainingPercent = usedPercent.map { min(100, max(0, 100 - $0)) }
         self.resetsAt = resetsAt
         self.windowMinutes = windowMinutes
+        self.isUnlimited = isUnlimited
     }
 
     public static func defaultLimits() -> [QuotaLimit] {
@@ -161,6 +235,70 @@ public struct QuotaLimit: Codable, Equatable, Sendable, Identifiable {
             QuotaLimit(id: "primary", label: "5小时", usedPercent: nil, resetsAt: nil, windowMinutes: 300),
             QuotaLimit(id: "secondary", label: "周限额", usedPercent: nil, resetsAt: nil, windowMinutes: 10_080)
         ]
+    }
+}
+
+struct QuotaWindowValue: Equatable, Sendable {
+    var usedPercent: Double?
+    var resetsAt: Date?
+    var windowMinutes: Int
+}
+
+enum QuotaLimitNormalizer {
+    static let fiveHourMinutes = 300
+    static let weeklyMinutes = 10_080
+
+    static func normalize(_ windows: [QuotaWindowValue]) -> [QuotaLimit]? {
+        guard !windows.isEmpty else {
+            return nil
+        }
+
+        let fiveHourWindow = windows.first { $0.windowMinutes == fiveHourMinutes }
+        let weeklyWindow = windows.first { $0.windowMinutes == weeklyMinutes }
+        guard fiveHourWindow != nil || weeklyWindow != nil else {
+            return nil
+        }
+
+        let fiveHourLimit: QuotaLimit
+        if let fiveHourWindow {
+            fiveHourLimit = makeLimit(
+                from: fiveHourWindow,
+                id: "primary",
+                label: "5小时"
+            )
+        } else if weeklyWindow != nil {
+            fiveHourLimit = QuotaLimit(
+                id: "primary",
+                label: "5小时",
+                usedPercent: nil,
+                resetsAt: nil,
+                windowMinutes: fiveHourMinutes,
+                isUnlimited: true
+            )
+        } else {
+            fiveHourLimit = QuotaLimit.defaultLimits()[0]
+        }
+
+        let weeklyLimit = weeklyWindow.map {
+            makeLimit(from: $0, id: "secondary", label: "周限额")
+        } ?? QuotaLimit.defaultLimits()[1]
+
+        return [fiveHourLimit, weeklyLimit]
+    }
+
+    private static func makeLimit(
+        from window: QuotaWindowValue,
+        id: String,
+        label: String
+    ) -> QuotaLimit {
+        QuotaLimit(
+            id: id,
+            label: label,
+            usedPercent: window.usedPercent,
+            resetsAt: window.resetsAt,
+            windowMinutes: window.windowMinutes,
+            isUnlimited: false
+        )
     }
 }
 
@@ -187,24 +325,42 @@ public struct DailyTokenUsage: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+public struct CodexDailyTokenBucket: Equatable, Sendable {
+    public var dayKey: String
+    public var tokens: Int
+
+    public init(dayKey: String, tokens: Int) {
+        self.dayKey = dayKey
+        self.tokens = max(0, tokens)
+    }
+}
+
+public enum TokenUsageOrigin: String, Codable, Equatable, Sendable {
+    case codexProfile
+    case rolloutLogs
+}
+
 public struct SnapshotSource: Codable, Equatable, Sendable {
     public var rootPath: String
     public var scannedFileCount: Int
     public var parsedEventCount: Int
     public var latestEventAt: Date?
     public var generatedBy: String
+    public var tokenUsageOrigin: TokenUsageOrigin?
 
     public init(
         rootPath: String,
         scannedFileCount: Int,
         parsedEventCount: Int,
         latestEventAt: Date?,
-        generatedBy: String = "CodexQuotaCollector"
+        generatedBy: String = "CodexQuotaCollector",
+        tokenUsageOrigin: TokenUsageOrigin? = nil
     ) {
         self.rootPath = rootPath
         self.scannedFileCount = scannedFileCount
         self.parsedEventCount = parsedEventCount
         self.latestEventAt = latestEventAt
         self.generatedBy = generatedBy
+        self.tokenUsageOrigin = tokenUsageOrigin
     }
 }

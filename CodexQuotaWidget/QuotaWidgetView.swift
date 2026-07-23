@@ -18,6 +18,7 @@ struct QuotaWidgetView: View {
         .containerBackground(for: .widget) {
             widgetBackground
         }
+        .widgetURL(QuotaConstants.manualRefreshURL)
     }
 
     private var smallLayout: some View {
@@ -61,16 +62,32 @@ struct QuotaWidgetView: View {
             Image(systemName: "gauge.medium")
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(.green)
-            Text("Codex")
-                .font(.headline)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
             Spacer()
-            Text(updatedLabel)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .lineLimit(1)
+            refreshFeedbackIcon
+            todayUsageBlock
+        }
+    }
+
+    private var todayUsageBlock: some View {
+        Text(todayTokensLabel)
+            .font(.system(size: 20, weight: .bold, design: .rounded))
+            .foregroundStyle(.primary)
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.76)
+            .allowsTightening(true)
+        .frame(minWidth: 82, alignment: .trailing)
+    }
+
+    @ViewBuilder
+    private var refreshFeedbackIcon: some View {
+        if let feedback = entry.snapshot.activeRefreshFeedback(now: entry.date) {
+            Image(systemName: imageName(for: feedback.state))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(color(for: feedback.state))
+                .frame(width: 16, height: 16)
+                .symbolRenderingMode(.hierarchical)
+                .accessibilityLabel(accessibilityLabel(for: feedback.state))
         }
     }
 
@@ -129,10 +146,39 @@ struct QuotaWidgetView: View {
         }
     }
 
-    private var updatedLabel: String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: entry.snapshot.updatedAt)
+    private var todayTokensLabel: String {
+        TrendCalendar.todayTokenLabel(from: entry.snapshot.trend)
+    }
+
+    private func imageName(for state: RefreshFeedbackState) -> String {
+        switch state {
+        case .refreshing:
+            return "arrow.triangle.2.circlepath.circle.fill"
+        case .succeeded:
+            return "checkmark.circle.fill"
+        case .failed:
+            return "exclamationmark.circle.fill"
+        }
+    }
+
+    private func color(for state: RefreshFeedbackState) -> Color {
+        switch state {
+        case .refreshing, .succeeded:
+            return .green
+        case .failed:
+            return .red
+        }
+    }
+
+    private func accessibilityLabel(for state: RefreshFeedbackState) -> String {
+        switch state {
+        case .refreshing:
+            return "正在刷新"
+        case .succeeded:
+            return "刷新完成"
+        case .failed:
+            return "刷新失败"
+        }
     }
 
 }
@@ -141,18 +187,32 @@ private struct WidgetLimitRow: View {
     var limit: QuotaLimit
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                label
-                Spacer(minLength: 4)
-                percent
-            }
+        if limit.isUnlimited == true {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
+                    label
+                    progressBar
+                        .frame(height: 11)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 8) {
-                progressBar
-                reset
+                percent
+                    .frame(width: 52)
             }
-            .frame(height: 11)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    label
+                    Spacer(minLength: 4)
+                    percent
+                }
+
+                HStack(spacing: 8) {
+                    progressBar
+                    reset
+                }
+                .frame(height: 11)
+            }
         }
     }
 
@@ -177,26 +237,44 @@ private struct WidgetLimitRow: View {
             .allowsTightening(true)
     }
 
+    @ViewBuilder
     private var percent: some View {
-        Text(percentText)
-            .font(.system(size: 20, weight: .bold, design: .rounded))
-            .monospacedDigit()
-            .lineLimit(1)
-            .minimumScaleFactor(0.74)
-            .allowsTightening(true)
-            .frame(minWidth: 48, alignment: .trailing)
-            .layoutPriority(2)
+        if limit.isUnlimited == true {
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(.green)
+                .symbolRenderingMode(.hierarchical)
+                .frame(minWidth: 48, alignment: .trailing)
+                .layoutPriority(2)
+                .accessibilityLabel("不限额")
+        } else {
+            Text(percentText)
+                .font(.system(size: 20, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.74)
+                .allowsTightening(true)
+                .frame(minWidth: 48, alignment: .trailing)
+                .layoutPriority(2)
+        }
     }
 
+    @ViewBuilder
     private var reset: some View {
-        Text(TrendCalendar.resetLabel(for: limit.resetsAt))
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(.secondary)
-            .monospacedDigit()
-            .lineLimit(1)
-            .minimumScaleFactor(0.78)
-            .allowsTightening(true)
-            .frame(width: 52, alignment: .trailing)
+        if limit.isUnlimited == true {
+            Color.clear
+                .frame(width: 52, height: 10)
+                .accessibilityHidden(true)
+        } else {
+            Text(TrendCalendar.resetLabel(for: limit.resetsAt))
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+                .allowsTightening(true)
+                .frame(width: 52, alignment: .trailing)
+        }
     }
 
     private var percentText: String {
@@ -207,7 +285,7 @@ private struct WidgetLimitRow: View {
     }
 
     private var progress: CGFloat {
-        CGFloat((limit.remainingPercent ?? 0) / 100)
+        limit.isUnlimited == true ? 1 : CGFloat((limit.remainingPercent ?? 0) / 100)
     }
 }
 
@@ -335,7 +413,7 @@ struct QuotaWidgetViewPreviews: PreviewProvider {
             updatedAt: .now,
             status: .ready,
             limits: [
-                QuotaLimit(id: "primary", label: "5小时", usedPercent: 63, resetsAt: Date().addingTimeInterval(2_700), windowMinutes: 300),
+                QuotaLimit(id: "primary", label: "5小时", usedPercent: nil, resetsAt: nil, windowMinutes: 300, isUnlimited: true),
                 QuotaLimit(id: "secondary", label: "周限额", usedPercent: 74, resetsAt: Date().addingTimeInterval(3600 * 24 * 3), windowMinutes: 10_080)
             ],
             trend: [

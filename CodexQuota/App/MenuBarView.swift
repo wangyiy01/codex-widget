@@ -160,20 +160,40 @@ private struct MenuQuotaLimitRow: View {
                 Text(limit.label)
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(percentText)
-                    .font(.system(size: 22, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                Text(TrendCalendar.resetLabel(for: limit.resetsAt))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 54, alignment: .trailing)
+                quotaValue
+                if limit.isUnlimited != true {
+                    Text(TrendCalendar.resetLabel(for: limit.resetsAt))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 54, alignment: .trailing)
+                }
             }
 
-            ProgressView(value: limit.remainingPercent ?? 0, total: 100)
+            ProgressView(value: progressValue, total: 100)
                 .tint(.green)
         }
         .padding(10)
         .background(.background.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var quotaValue: some View {
+        if limit.isUnlimited == true {
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 22, weight: .bold))
+                .foregroundStyle(.green)
+                .symbolRenderingMode(.hierarchical)
+                .help("不限额")
+                .accessibilityLabel("不限额")
+        } else {
+            Text(percentText)
+                .font(.system(size: 22, weight: .bold, design: .rounded))
+                .monospacedDigit()
+        }
+    }
+
+    private var progressValue: Double {
+        limit.isUnlimited == true ? 100 : limit.remainingPercent ?? 0
     }
 
     private var percentText: String {

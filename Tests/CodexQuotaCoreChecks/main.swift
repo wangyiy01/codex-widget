@@ -31,13 +31,22 @@ struct CodexQuotaCoreChecks {
         let checks = CodexQuotaCoreChecks()
         try checks.parseTokenCountLineWithRateLimits()
         try checks.collectorBuildsFiveDayTrendAndDeduplicatesArchivedCopy()
-        try checks.collectorPrefersCodexRateLimitOverModelSpecificLimit()
+        try checks.collectorUsesLiveLimitsWhenAvailable()
+        try checks.collectorDoesNotMixLogLimitsWhenLiveProviderFails()
+        try checks.collectorUsesOfficialProfileTokenBuckets()
+        try checks.officialProfileTrendDoesNotInventLocalDayZero()
+        try checks.collectorDoesNotFallbackToLogsWhenOfficialTokenRequestFails()
+        try checks.liveProviderTreatsMissingPercentAsUnknown()
+        try checks.liveProviderMapsWeeklyOnlySchemaToUnlimitedFiveHour()
+        try checks.collectorFallbackPrefersCodexRateLimitOverModelSpecificLimit()
         try checks.collectorHandlesMissingRateLimitData()
         try checks.parserHandlesPayloadRateLimitsWithNullInfo()
         try checks.collectorIgnoresMalformedLinesAndReportsEmptyData()
         try checks.snapshotPreservesPreviousValuesWhenRefreshIsUnreliable()
+        try checks.snapshotStaleThresholdCoversIdleRefreshInterval()
         try checks.scannerKeepsRecentHistoryAndActiveLongRunningSessions()
         try checks.resetLabelUsesTimeTodayAndDateForLaterDay()
+        try checks.todayTokenLabelUsesCurrentDayWithFallback()
         try checks.snapshotStoreWritesAndLoadsMirrorURLs()
         print("CodexQuotaCoreChecks passed")
     }
@@ -99,35 +108,231 @@ struct CodexQuotaCoreChecks {
         try check(snapshot.dailyAverageTokens == 120, "daily average mismatch")
     }
 
-    func collectorPrefersCodexRateLimitOverModelSpecificLimit() throws {
+    func collectorUsesLiveLimitsWhenAvailable() throws {
         let root = try makeTemporaryCodexRoot()
-        let timestamp = "2026-06-13T08:00:00.000Z"
         let contents = tokenLine(
-            timestamp: timestamp,
+            timestamp: "2026-06-21T12:00:00.000Z",
             lastTotal: 300,
             cumulativeTotal: 600,
-            primaryUsed: 0,
-            secondaryUsed: 0,
-            limitID: "codex_bengalfox"
+            primaryUsed: 1,
+            secondaryUsed: 49,
+            limitID: "codex"
         )
             + "\n"
             + tokenLine(
-                timestamp: timestamp,
-                lastTotal: 300,
-                cumulativeTotal: 600,
-                primaryUsed: 42,
-                secondaryUsed: 11,
-                limitID: "codex"
+                timestamp: "2026-06-25T12:24:23.000Z",
+                lastTotal: 400,
+                cumulativeTotal: 1_000,
+                primaryUsed: 0,
+                secondaryUsed: 0,
+                limitID: "codex_bengalfox"
+            )
+
+        try writeFile(root: root, path: "sessions/2026/06/25/rollout-current.jsonl", contents: contents)
+
+        let liveLimits = [
+            QuotaLimit(id: "primary", label: "5小时", usedPercent: 57, resetsAt: date("2026-06-25T15:22:00.000Z"), windowMinutes: 300),
+            QuotaLimit(id: "secondary", label: "周限额", usedPercent: 28, resetsAt: date("2026-07-02T00:02:17.000Z"), windowMinutes: 10_080)
+        ]
+        let collector = CodexQuotaCollector(liveLimitProvider: FakeLiveLimitProvider(limits: liveLimits))
+        let snapshot = collector.collect(from: root, now: date("2026-06-25T12:30:00.000Z"), calendar: utcCalendar)
+
+        try check(snapshot.status == .ready, "snapshot should be ready")
+        try check(snapshot.limits[0].remainingPercent == 43, "collector should use app-server primary remaining")
+        try check(snapshot.limits[1].remainingPercent == 72, "collector should use app-server secondary remaining")
+        try check(snapshot.trend.last?.tokens == 400, "trend should still come from logs")
+    }
+
+    func collectorDoesNotMixLogLimitsWhenLiveProviderFails() throws {
+        let root = try makeTemporaryCodexRoot()
+        let contents = tokenLine(
+            timestamp: "2026-06-25T12:24:23.000Z",
+            lastTotal: 400,
+            cumulativeTotal: 1_000,
+            primaryUsed: 1,
+            secondaryUsed: 49,
+            limitID: "codex"
+        )
+
+        try writeFile(root: root, path: "sessions/2026/06/25/rollout-current.jsonl", contents: contents)
+
+        let collector = CodexQuotaCollector(liveLimitProvider: FakeLiveLimitProvider(limits: nil))
+        let snapshot = collector.collect(from: root, now: date("2026-06-25T12:30:00.000Z"), calendar: utcCalendar)
+
+        try check(snapshot.status == .ready, "snapshot with failed live provider should still include token history")
+        try check(snapshot.trend.last?.tokens == 400, "trend should still come from logs when live provider fails")
+        try check(snapshot.limits.allSatisfy { $0.remainingPercent == nil }, "failed live provider should not mix in log quota values")
+    }
+
+    func collectorUsesOfficialProfileTokenBuckets() throws {
+        let root = try makeTemporaryCodexRoot()
+        let localLog = tokenLine(
+            timestamp: "2026-07-10T12:00:00.000Z",
+            lastTotal: 1_131_065_399,
+            cumulativeTotal: 1_131_065_399,
+            primaryUsed: 3,
+            secondaryUsed: 42,
+            limitID: "codex"
+        )
+        try writeFile(root: root, path: "sessions/2026/07/10/rollout-current.jsonl", contents: localLog)
+
+        let officialBuckets = [
+            CodexDailyTokenBucket(dayKey: "2026-07-06", tokens: 76_055_121),
+            CodexDailyTokenBucket(dayKey: "2026-07-07", tokens: 130_600_661),
+            CodexDailyTokenBucket(dayKey: "2026-07-08", tokens: 185_065_251),
+            CodexDailyTokenBucket(dayKey: "2026-07-09", tokens: 23_172_953),
+            CodexDailyTokenBucket(dayKey: "2026-07-10", tokens: 96_266_428),
+        ]
+        let collector = CodexQuotaCollector(
+            tokenUsageProvider: FakeTokenUsageProvider(buckets: officialBuckets)
+        )
+        let snapshot = collector.collect(
+            from: root,
+            now: date("2026-07-10T13:00:00.000Z"),
+            calendar: utcCalendar
+        )
+
+        try check(snapshot.trend.map(\.tokens) == officialBuckets.map(\.tokens), "trend should use official profile buckets")
+        try check(snapshot.trend.last?.tokens == 96_266_428, "today should match the official profile bucket")
+        try check(snapshot.source.tokenUsageOrigin == .codexProfile, "snapshot should record the official token origin")
+    }
+
+    func officialProfileTrendDoesNotInventLocalDayZero() throws {
+        let root = try makeTemporaryCodexRoot()
+        let localLog = tokenLine(
+            timestamp: "2026-07-11T01:37:30.000Z",
+            lastTotal: 500,
+            cumulativeTotal: 500,
+            primaryUsed: 12,
+            secondaryUsed: 2,
+            limitID: "codex"
+        )
+        try writeFile(root: root, path: "sessions/2026/07/11/rollout-current.jsonl", contents: localLog)
+
+        let officialBuckets = [
+            CodexDailyTokenBucket(dayKey: "2026-07-07", tokens: 130_600_661),
+            CodexDailyTokenBucket(dayKey: "2026-07-08", tokens: 185_065_251),
+            CodexDailyTokenBucket(dayKey: "2026-07-09", tokens: 23_172_953),
+            CodexDailyTokenBucket(dayKey: "2026-07-10", tokens: 285_557_012),
+        ]
+        let collector = CodexQuotaCollector(
+            tokenUsageProvider: FakeTokenUsageProvider(buckets: officialBuckets)
+        )
+        let snapshot = collector.collect(
+            from: root,
+            now: date("2026-07-11T01:39:00.000Z"),
+            calendar: utcCalendar
+        )
+
+        try check(snapshot.trend.last?.dayKey == "2026-07-10", "trend should end at the latest official profile day")
+        try check(snapshot.trend.last?.tokens == 285_557_012, "latest official bucket should remain visible across local midnight")
+        try check(!snapshot.trend.contains { $0.dayKey == "2026-07-11" }, "collector must not invent a zero bucket for a local day missing from the profile")
+    }
+
+    func collectorDoesNotFallbackToLogsWhenOfficialTokenRequestFails() throws {
+        let root = try makeTemporaryCodexRoot()
+        let localLog = tokenLine(
+            timestamp: "2026-07-10T12:00:00.000Z",
+            lastTotal: 1_131_065_399,
+            cumulativeTotal: 1_131_065_399,
+            primaryUsed: 3,
+            secondaryUsed: 42,
+            limitID: "codex"
+        )
+        try writeFile(root: root, path: "sessions/2026/07/10/rollout-current.jsonl", contents: localLog)
+
+        let collector = CodexQuotaCollector(
+            tokenUsageProvider: FakeTokenUsageProvider(buckets: nil)
+        )
+        let snapshot = collector.collect(
+            from: root,
+            now: date("2026-07-10T13:00:00.000Z"),
+            calendar: utcCalendar
+        )
+
+        try check(snapshot.trend.allSatisfy { $0.tokens == 0 }, "failed official request must not fall back to local token totals")
+        try check(snapshot.source.tokenUsageOrigin == nil, "failed official request should not claim an official result")
+    }
+
+    func liveProviderTreatsMissingPercentAsUnknown() throws {
+        let root = try makeTemporaryCodexRoot()
+        let executable = root.appendingPathComponent("fake-codex")
+        let script = """
+        #!/bin/zsh
+        IFS= read -r initialize_request
+        echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+        IFS= read -r limits_request
+        echo '{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"windowDurationMins":300},"secondary":{"usedPercent":25,"windowDurationMins":10080}},"rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":80},"secondary":{"usedPercent":90}}}}}'
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+
+        let limits = CodexAppServerQuotaProvider(codexURL: executable).currentLimits(timeout: 2)
+
+        try check(limits?[0].usedPercent == nil, "missing primary percent should remain unknown")
+        try check(limits?[0].remainingPercent == nil, "missing primary percent should not display full quota")
+        try check(limits?[1].remainingPercent == 75, "valid secondary percent should still be parsed")
+    }
+
+    func liveProviderMapsWeeklyOnlySchemaToUnlimitedFiveHour() throws {
+        let root = try makeTemporaryCodexRoot()
+        let executable = root.appendingPathComponent("fake-codex-weekly-only")
+        let script = """
+        #!/bin/zsh
+        IFS= read -r initialize_request
+        echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+        IFS= read -r limits_request
+        echo '{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":69,"windowDurationMins":10080,"resetsAt":1785265495},"secondary":null},"rateLimitsByLimitId":{}}}'
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+
+        let limits = CodexAppServerQuotaProvider(codexURL: executable).currentLimits(timeout: 2)
+
+        try check(limits?[0].label == "5小时", "first row should remain the five-hour quota")
+        try check(limits?[0].isUnlimited == true, "missing five-hour window with a valid weekly window should be unlimited")
+        try check(limits?[0].remainingPercent == nil, "unlimited five-hour quota should not expose a percentage")
+        try check(limits?[0].resetsAt == nil, "unlimited five-hour quota should not expose a reset time")
+        try check(limits?[1].label == "周限额", "weekly window should be normalized to the second row")
+        try check(limits?[1].remainingPercent == 31, "weekly remaining percent should be parsed from the promoted primary window")
+        try check(limits?[1].windowMinutes == 10_080, "weekly window duration should remain one week")
+        try check(limits?[1].resetsAt == Date(timeIntervalSince1970: 1_785_265_495), "weekly reset should be preserved")
+    }
+
+    func collectorFallbackPrefersCodexRateLimitOverModelSpecificLimit() throws {
+        let root = try makeTemporaryCodexRoot()
+        let contents = tokenLine(
+            timestamp: "2026-06-21T12:00:00.000Z",
+            lastTotal: 300,
+            cumulativeTotal: 600,
+            primaryUsed: 1,
+            secondaryUsed: 49,
+            limitID: "codex",
+            primaryReset: Int(date("2026-06-21T16:01:09.000Z").timeIntervalSince1970),
+            secondaryReset: Int(date("2026-06-24T21:37:45.000Z").timeIntervalSince1970)
+        )
+            + "\n"
+            + tokenLine(
+                timestamp: "2026-06-25T12:24:23.000Z",
+                lastTotal: 400,
+                cumulativeTotal: 1_000,
+                primaryUsed: 0,
+                secondaryUsed: 0,
+                limitID: "codex_bengalfox",
+                primaryReset: Int(date("2026-06-25T17:24:14.000Z").timeIntervalSince1970),
+                secondaryReset: Int(date("2026-07-02T12:24:14.000Z").timeIntervalSince1970)
             )
 
         try writeFile(root: root, path: "sessions/2026/06/13/rollout-current.jsonl", contents: contents)
 
-        let snapshot = CodexQuotaCollector().collect(from: root, now: date("2026-06-13T12:00:00.000Z"), calendar: utcCalendar)
+        let snapshot = CodexQuotaCollector().collect(from: root, now: date("2026-06-25T12:30:00.000Z"), calendar: utcCalendar)
 
         try check(snapshot.status == .ready, "snapshot should be ready")
         try check(snapshot.source.parsedEventCount == 2, "rate limits with different ids should not deduplicate")
-        try check(snapshot.limits[0].remainingPercent == 58, "collector should prefer codex primary rate limit")
-        try check(snapshot.limits[1].remainingPercent == 89, "collector should prefer codex secondary rate limit")
+        try check(snapshot.limits[0].remainingPercent == 99, "fallback should prefer codex primary rate limit")
+        try check(snapshot.limits[1].remainingPercent == 51, "fallback should prefer codex secondary rate limit")
+        try check(snapshot.limits[0].resetsAt == date("2026-06-21T16:01:09.000Z"), "fallback should not use model-specific primary reset")
+        try check(snapshot.limits[1].resetsAt == date("2026-06-24T21:37:45.000Z"), "fallback should not use model-specific secondary reset")
     }
 
     func collectorHandlesMissingRateLimitData() throws {
@@ -223,6 +428,47 @@ struct CodexQuotaCoreChecks {
         )
         let preservedSuspicious = suspiciousFullRefresh.preservingStableValues(from: previous, now: date("2026-06-13T08:05:00.000Z"))
         try check(preservedSuspicious.limits[0].remainingPercent == 75, "suspicious full refresh should preserve previous primary quota")
+        try check(preservedSuspicious.updatedAt == suspiciousFullRefresh.updatedAt, "preserving quota should keep the new collection time")
+        try check(preservedSuspicious.dailyAverageTokens == 140_500_000, "preserving quota should keep the new trend data")
+        try check(preservedSuspicious.status == .stale, "preserved quota should be marked stale")
+
+        var missingLimitRefresh = suspiciousFullRefresh
+        missingLimitRefresh.limits = QuotaLimit.defaultLimits()
+        let preservedMissingLimits = missingLimitRefresh.preservingStableValues(from: previous, now: date("2026-06-13T08:05:00.000Z"))
+        try check(preservedMissingLimits.limits[0].remainingPercent == 75, "missing limits should preserve previous primary quota")
+        try check(preservedMissingLimits.dailyAverageTokens == 140_500_000, "missing limits should keep the new trend data")
+        try check(preservedMissingLimits.message == "实时额度暂不可用，保留上次成功结果", "missing limits should explain the preserved quota")
+
+        var previousOfficial = previous
+        previousOfficial.source.tokenUsageOrigin = .codexProfile
+        var failedOfficialRefresh = suspiciousFullRefresh
+        failedOfficialRefresh.limits = previous.limits
+        failedOfficialRefresh.trend = DailyTokenUsage.emptyLastFiveDays(
+            now: date("2026-06-13T08:05:00.000Z"),
+            calendar: utcCalendar
+        )
+        failedOfficialRefresh.dailyAverageTokens = 0
+        failedOfficialRefresh.source.tokenUsageOrigin = nil
+        let preservedOfficial = failedOfficialRefresh.preservingStableValues(
+            from: previousOfficial,
+            now: date("2026-06-13T08:05:00.000Z")
+        )
+        try check(preservedOfficial.trend == previousOfficial.trend, "failed official token request should preserve the previous official trend")
+        try check(preservedOfficial.source.tokenUsageOrigin == .codexProfile, "preserved official trend should keep its origin")
+        try check(preservedOfficial.status == .stale, "preserved official trend should be marked stale")
+        try check(preservedOfficial.message == "官方 Token 暂不可用，保留上次成功结果", "preserved official trend should explain why it is stale")
+    }
+
+    func snapshotStaleThresholdCoversIdleRefreshInterval() throws {
+        let updatedAt = date("2026-06-25T12:00:00.000Z")
+        var snapshot = QuotaSnapshot.placeholder(now: updatedAt)
+        snapshot.status = .ready
+
+        let afterIdleRefreshInterval = updatedAt.addingTimeInterval(30 * 60)
+        let afterStaleThreshold = updatedAt.addingTimeInterval(46 * 60)
+
+        try check(snapshot.markingStaleIfNeeded(now: afterIdleRefreshInterval).status == .ready, "snapshot should remain ready through the idle refresh interval")
+        try check(snapshot.markingStaleIfNeeded(now: afterStaleThreshold).status == .stale, "snapshot should become stale after 45 minutes")
     }
 
     func scannerKeepsRecentHistoryAndActiveLongRunningSessions() throws {
@@ -257,6 +503,25 @@ struct CodexQuotaCoreChecks {
 
         try check(TrendCalendar.resetLabel(for: sameDayReset, now: now, calendar: calendar) == "15:30", "same-day reset label mismatch")
         try check(TrendCalendar.resetLabel(for: laterReset, now: now, calendar: calendar) == "6月18日", "later reset label mismatch")
+    }
+
+    func todayTokenLabelUsesCurrentDayWithFallback() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+
+        let now = date("2026-06-13T04:00:00.000Z")
+        let points = [
+            DailyTokenUsage(dayKey: "2026-06-12", label: "06-12", tokens: 900_000),
+            DailyTokenUsage(dayKey: "2026-06-13", label: "06-13", tokens: 55_131_353),
+        ]
+        let stalePoints = [
+            DailyTokenUsage(dayKey: "2026-06-11", label: "06-11", tokens: 120_000),
+            DailyTokenUsage(dayKey: "2026-06-12", label: "06-12", tokens: 340_000),
+        ]
+
+        try check(TrendCalendar.todayTokenLabel(from: points, now: now, calendar: calendar) == "55.1M", "today token label mismatch")
+        try check(TrendCalendar.todayTokenLabel(from: stalePoints, now: now, calendar: calendar) == "340.0K", "today token fallback mismatch")
+        try check(TrendCalendar.todayTokenLabel(from: [], now: now, calendar: calendar) == "0", "empty today token label mismatch")
     }
 
     func snapshotStoreWritesAndLoadsMirrorURLs() throws {
@@ -324,7 +589,9 @@ struct CodexQuotaCoreChecks {
         primaryUsed: Double? = nil,
         secondaryUsed: Double? = nil,
         includeRateLimits: Bool = true,
-        limitID: String = "codex"
+        limitID: String = "codex",
+        primaryReset: Int = 1_781_334_127,
+        secondaryReset: Int = 1_781_765_477
     ) -> String {
         var root: [String: Any] = [
             "timestamp": timestamp,
@@ -346,14 +613,14 @@ struct CodexQuotaCoreChecks {
                 rateLimits["primary"] = [
                     "used_percent": primaryUsed,
                     "window_minutes": 300,
-                    "resets_at": 1_781_334_127
+                    "resets_at": primaryReset
                 ]
             }
             if let secondaryUsed {
                 rateLimits["secondary"] = [
                     "used_percent": secondaryUsed,
                     "window_minutes": 10_080,
-                    "resets_at": 1_781_765_477
+                    "resets_at": secondaryReset
                 ]
             }
             root["rate_limits"] = rateLimits
@@ -361,5 +628,21 @@ struct CodexQuotaCoreChecks {
 
         let data = try! JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
         return String(data: data, encoding: .utf8)!
+    }
+}
+
+private struct FakeLiveLimitProvider: CodexQuotaLiveLimitProviding {
+    var limits: [QuotaLimit]?
+
+    func currentLimits(timeout _: TimeInterval) -> [QuotaLimit]? {
+        limits
+    }
+}
+
+private struct FakeTokenUsageProvider: CodexTokenUsageProviding {
+    var buckets: [CodexDailyTokenBucket]?
+
+    func currentDailyTokenUsage(timeout _: TimeInterval) -> [CodexDailyTokenBucket]? {
+        buckets
     }
 }

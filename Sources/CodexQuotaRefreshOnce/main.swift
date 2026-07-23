@@ -6,7 +6,10 @@ import Foundation
 struct CodexQuotaRefreshOnce {
     static func main() throws {
         let root = codexRoot()
-        let snapshot = CodexQuotaCollector().collect(from: root)
+        let snapshot = CodexQuotaCollector(
+            liveLimitProvider: CodexAppServerQuotaProvider(),
+            tokenUsageProvider: CodexProfileTokenProvider()
+        ).collect(from: root)
         try QuotaSnapshotStore.defaultStore().save(snapshot)
 
         let primary = snapshot.limits.first { $0.id == "primary" }?.remainingPercent
@@ -17,6 +20,9 @@ struct CodexQuotaRefreshOnce {
         print("files=\(snapshot.source.scannedFileCount) events=\(snapshot.source.parsedEventCount)")
         print("primaryRemaining=\(primary.map { String(Int($0.rounded())) } ?? "nil")")
         print("secondaryRemaining=\(secondary.map { String(Int($0.rounded())) } ?? "nil")")
+        print("primaryUnlimited=\(snapshot.limits.first { $0.id == "primary" }?.isUnlimited == true)")
+        print("tokenOrigin=\(snapshot.source.tokenUsageOrigin?.rawValue ?? "nil")")
+        print("todayTokens=\(snapshot.trend.last?.tokens ?? 0)")
     }
 
     private static func codexRoot() -> URL {

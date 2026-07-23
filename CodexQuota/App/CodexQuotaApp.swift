@@ -30,8 +30,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
+        ProcessInfo.processInfo.disableAutomaticTermination("CodexQuota keeps the menu bar item up to date")
         Task { @MainActor [refreshController] in
             await refreshController.refresh()
         }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard urls.contains(where: QuotaConstants.isManualRefreshURL) else {
+            return
+        }
+
+        Task { @MainActor [refreshController] in
+            await refreshController.refresh(showWidgetFeedback: true)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        Task { @MainActor [refreshController] in
+            await refreshController.refresh(showWidgetFeedback: false)
+        }
+        return false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        .terminateCancel
     }
 }

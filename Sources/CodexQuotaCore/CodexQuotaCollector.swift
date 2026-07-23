@@ -1,12 +1,29 @@
 import Foundation
 
+public protocol CodexQuotaLiveLimitProviding: Sendable {
+    func currentLimits(timeout: TimeInterval) -> [QuotaLimit]?
+}
+
+public protocol CodexTokenUsageProviding: Sendable {
+    func currentDailyTokenUsage(timeout: TimeInterval) -> [CodexDailyTokenBucket]?
+}
+
 public struct CodexQuotaCollector: Sendable {
     public var scanner: RolloutLogScanner
     public var eventCache: RolloutParsedEventCache?
+    public var liveLimitProvider: (any CodexQuotaLiveLimitProviding)?
+    public var tokenUsageProvider: (any CodexTokenUsageProviding)?
 
-    public init(scanner: RolloutLogScanner = RolloutLogScanner(), eventCache: RolloutParsedEventCache? = nil) {
+    public init(
+        scanner: RolloutLogScanner = RolloutLogScanner(),
+        eventCache: RolloutParsedEventCache? = nil,
+        liveLimitProvider: (any CodexQuotaLiveLimitProviding)? = nil,
+        tokenUsageProvider: (any CodexTokenUsageProviding)? = nil
+    ) {
         self.scanner = scanner
         self.eventCache = eventCache
+        self.liveLimitProvider = liveLimitProvider
+        self.tokenUsageProvider = tokenUsageProvider
     }
 
     public func collect(from codexRoot: URL, now: Date = Date(), calendar: Calendar = .current) -> QuotaSnapshot {
@@ -30,12 +47,20 @@ public struct CodexQuotaCollector: Sendable {
             }
         }
 
+        let hasLiveLimitProvider = liveLimitProvider != nil
+        let liveLimits = liveLimitProvider?.currentLimits(timeout: 8)
+        let hasTokenUsageProvider = tokenUsageProvider != nil
+        let officialTokenUsage = tokenUsageProvider?.currentDailyTokenUsage(timeout: 8)
         return QuotaSnapshotBuilder.build(
             events: events,
             rootPath: rootPath,
             scannedFileCount: files.count,
             now: now,
-            calendar: calendar
+            calendar: calendar,
+            liveLimits: liveLimits,
+            allowsLogLimitFallback: !hasLiveLimitProvider,
+            officialTokenUsage: officialTokenUsage,
+            allowsLogTokenFallback: !hasTokenUsageProvider
         )
     }
 }
@@ -46,9 +71,13 @@ enum QuotaSnapshotBuilder {
         rootPath: String,
         scannedFileCount: Int,
         now: Date,
-        calendar: Calendar
+        calendar: Calendar,
+        liveLimits: [QuotaLimit]? = nil,
+        allowsLogLimitFallback: Bool = true,
+        officialTokenUsage: [CodexDailyTokenBucket]? = nil,
+        allowsLogTokenFallback: Bool = true
     ) -> QuotaSnapshot {
-        guard !events.isEmpty else {
+        guard !events.isEmpty || liveLimits != nil || officialTokenUsage != nil else {
             return QuotaSnapshot(
                 updatedAt: now,
                 status: .empty,
@@ -62,11 +91,31 @@ enum QuotaSnapshotBuilder {
 
         let sortedEvents = events.sorted { $0.timestamp < $1.timestamp }
         let latestEventAt = sortedEvents.last?.timestamp
-        let latestRateLimitEvent = latestCodexRateLimitEvent(in: sortedEvents)
-        let trend = buildTrend(from: events, now: now, calendar: calendar)
+        let latestRateLimitEvent = allowsLogLimitFallback
+            ? latestCodexRateLimitEvent(in: sortedEvents)
+            : nil
+        let trend: [DailyTokenUsage]
+        let tokenUsageOrigin: TokenUsageOrigin?
+        if let officialTokenUsage {
+            trend = buildOfficialTrend(from: officialTokenUsage)
+            tokenUsageOrigin = .codexProfile
+        } else if allowsLogTokenFallback {
+            trend = buildTrend(from: events, now: now, calendar: calendar)
+            tokenUsageOrigin = .rolloutLogs
+        } else {
+            trend = DailyTokenUsage.emptyLastFiveDays(now: now, calendar: calendar)
+            tokenUsageOrigin = nil
+        }
         let dailyAverage = trend.isEmpty ? 0 : trend.reduce(0) { $0 + $1.tokens } / trend.count
-        let limits = buildLimits(from: latestRateLimitEvent)
-        let message = limits.allSatisfy { $0.usedPercent == nil } ? "已找到 token 历史，但暂无额度窗口数据" : nil
+        let limits = liveLimits ?? buildLimits(from: latestRateLimitEvent)
+        let message: String?
+        if limits.allSatisfy({ $0.usedPercent == nil }) {
+            message = "已找到 token 历史，但暂无额度窗口数据"
+        } else if !allowsLogTokenFallback && officialTokenUsage == nil {
+            message = "官方 Token 暂不可用"
+        } else {
+            message = nil
+        }
 
         return QuotaSnapshot(
             updatedAt: now,
@@ -74,16 +123,21 @@ enum QuotaSnapshotBuilder {
             limits: limits,
             trend: trend,
             dailyAverageTokens: dailyAverage,
-            source: SnapshotSource(rootPath: rootPath, scannedFileCount: scannedFileCount, parsedEventCount: events.count, latestEventAt: latestEventAt),
+            source: SnapshotSource(
+                rootPath: rootPath,
+                scannedFileCount: scannedFileCount,
+                parsedEventCount: events.count,
+                latestEventAt: latestEventAt,
+                tokenUsageOrigin: tokenUsageOrigin
+            ),
             message: message
         )
     }
 
     private static func latestCodexRateLimitEvent(in sortedEvents: [RolloutTokenEvent]) -> RolloutTokenEvent? {
         let rateLimitEvents = sortedEvents.filter { $0.primary != nil || $0.secondary != nil }
-        return rateLimitEvents.last { $0.limitID == "codex" }
+        return rateLimitEvents.last { $0.limitID?.lowercased() == "codex" }
             ?? rateLimitEvents.last { $0.limitID == nil }
-            ?? rateLimitEvents.last
     }
 
     private static func buildLimits(from event: RolloutTokenEvent?) -> [QuotaLimit] {
@@ -91,22 +145,17 @@ enum QuotaSnapshotBuilder {
             return QuotaLimit.defaultLimits()
         }
 
-        return [
-            QuotaLimit(
-                id: "primary",
-                label: "5小时",
-                usedPercent: event.primary?.usedPercent,
-                resetsAt: event.primary?.resetsAt,
-                windowMinutes: event.primary?.windowMinutes ?? 300
-            ),
-            QuotaLimit(
-                id: "secondary",
-                label: "周限额",
-                usedPercent: event.secondary?.usedPercent,
-                resetsAt: event.secondary?.resetsAt,
-                windowMinutes: event.secondary?.windowMinutes ?? 10_080
-            )
-        ]
+        let windows = [event.primary, event.secondary].compactMap { window in
+            window.map {
+                QuotaWindowValue(
+                    usedPercent: $0.usedPercent,
+                    resetsAt: $0.resetsAt,
+                    windowMinutes: $0.windowMinutes
+                )
+            }
+        }
+
+        return QuotaLimitNormalizer.normalize(windows) ?? QuotaLimit.defaultLimits()
     }
 
     private static func buildTrend(from events: [RolloutTokenEvent], now: Date, calendar: Calendar) -> [DailyTokenUsage] {
@@ -132,6 +181,18 @@ enum QuotaSnapshotBuilder {
                 dayKey: key,
                 label: TrendCalendar.shortLabel(for: dayStart, calendar: calendar),
                 tokens: buckets[key, default: 0]
+            )
+        }
+    }
+
+    private static func buildOfficialTrend(from dailyUsage: [CodexDailyTokenBucket]) -> [DailyTokenUsage] {
+        let serverBuckets = Dictionary(dailyUsage.map { ($0.dayKey, $0.tokens) }, uniquingKeysWith: max)
+
+        return serverBuckets.keys.sorted().suffix(5).map { key in
+            return DailyTokenUsage(
+                dayKey: key,
+                label: String(key.suffix(5)),
+                tokens: serverBuckets[key, default: 0]
             )
         }
     }
