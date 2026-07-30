@@ -432,6 +432,22 @@ struct CodexQuotaCoreChecks {
         try check(preservedSuspicious.dailyAverageTokens == 140_500_000, "preserving quota should keep the new trend data")
         try check(preservedSuspicious.status == .stale, "preserved quota should be marked stale")
 
+        var validResetRefresh = suspiciousFullRefresh
+        validResetRefresh.limits[0] = previous.limits[0]
+        validResetRefresh.limits[1] = QuotaLimit(
+            id: "secondary",
+            label: "周限额",
+            usedPercent: 0,
+            resetsAt: date("2026-06-25T06:51:17.000Z"),
+            windowMinutes: 10_080
+        )
+        let acceptedReset = validResetRefresh.preservingStableValues(
+            from: previous,
+            now: date("2026-06-13T08:05:00.000Z")
+        )
+        try check(acceptedReset.limits[1].remainingPercent == 100, "a later reset window should accept refreshed full quota")
+        try check(acceptedReset.status == .ready, "a valid later reset window should remain ready")
+
         var missingLimitRefresh = suspiciousFullRefresh
         missingLimitRefresh.limits = QuotaLimit.defaultLimits()
         let preservedMissingLimits = missingLimitRefresh.preservingStableValues(from: previous, now: date("2026-06-13T08:05:00.000Z"))

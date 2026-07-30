@@ -187,9 +187,17 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
                 continue
             }
 
-            if updatedAt < previousReset || limit.resetsAt == previousReset {
-                return true
+            if updatedAt >= previousReset {
+                continue
             }
+
+            if let currentReset = limit.resetsAt,
+               currentReset > previousReset,
+               currentReset > updatedAt {
+                continue
+            }
+
+            return true
         }
 
         return false
